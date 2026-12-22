@@ -588,11 +588,11 @@ def make_clock(clock_type):
     if clock_type == 'sbs':
         return Clock(freq=20e6, max_freq_error=100e-6, jitter=500e-9)
     if clock_type == 'dump1090' or clock_type == 'unknown':
-        # local patch: was 500 ns. Our dump1090-fa sites measure about 0.2 us end to end (2026-12-22)
-        return Clock(freq=12e6, max_freq_error=100e-6, jitter=200e-9)
+        # local patch: was 500 ns. Measured on ADS-B, one reply: 40-50 ns at GP2 and poseidon, 100 ns at LP
+        return Clock(freq=12e6, max_freq_error=100e-6, jitter=80e-9)
     raise NotImplementedError("{ct}".format(ct=clock_type))
 
-cdef int cp_size = 32
+cdef int cp_size = 64  # local patch: was 32, the line fit wants more points
 
 cdef int drift_n_stable = 12
 
@@ -627,9 +627,9 @@ cdef class ClockPairing(object):
     cdef double outlier_total
     cdef double update_total
     # needs to be cp_size big, can't use it here though
-    cdef double ts_base[32]
-    cdef double ts_peer[32]
-    cdef double var[32]
+    cdef double ts_base[64]
+    cdef double ts_peer[64]
+    cdef double var[64]
     cdef double var_sum
     cdef int outliers
     cdef double cumulative_error
@@ -713,7 +713,7 @@ cdef class ClockPairing(object):
 
         return self.valid
 
-    cdef update(self, address, double base_ts, double peer_ts, double base_interval, double peer_interval, double now, ac):
+    cpdef update(self, address, double base_ts, double peer_ts, double base_interval, double peer_interval, double now, ac):
         """Update the relative drift and offset of this pairing given:
 
         address: the ICAO address of the sync aircraft, for logging purposes
@@ -776,6 +776,8 @@ cdef class ClockPairing(object):
                 outlier_threshold = self.outlier_threshold
             else:
                 outlier_threshold = 2.0 * self.outlier_threshold
+            # local patch: after a gap LP's clock is off by up to 250 ns per second, that is not an outlier
+            outlier_threshold += 250e-9 * min(30.0, now - self.updated)
 
             abs_error = abs(prediction_error)
             self.base.num_syncs += 1
@@ -966,27 +968,57 @@ cdef class ClockPairing(object):
         self.ts_peer[self.n] = peer_ts
         self.var[self.n] = p_var
 
-        cdef double elapsed
-        cdef double max_elapsed = 20
-        cdef double keep
-
-        if self.n == 0:
-            self.base_avg = base_ts
-            self.peer_avg = peer_ts
-        else:
-            elapsed = base_ts - self.ts_base[self.n]
-            if elapsed < max_elapsed:
-                keep = ((1 - elapsed / max_elapsed) ** 2) * 0.75
-                self.base_avg = self.base_avg * keep + base_ts * (1 - keep)
-                self.peer_avg = self.peer_avg * keep + peer_ts * (1 - keep)
-            else:
-                self.base_avg = base_ts
-                self.peer_avg = peer_ts
-
         self.n += 1
 
         self.var_sum += p_var
 
+        self._fit_line()
+
+    cdef void _fit_line(self):
+        """Local patch: predict from a least-squares line through the sync points of the last 10 s.
+
+        Upstream moved an average 25% toward each new point: 60-90 ns of error between good clocks, and
+        microseconds for many points after a gap. Not a longer line: LP's oscillator changes its
+        frequency within seconds. Points far off the line count less."""
+        cdef int last = self.n - 1
+        cdef int first = last
+        cdef int i, k
+        cdef double x0 = self.ts_base[last]
+        cdef double y0 = self.ts_peer[last]
+        cdef double limit = 200e-9 * self.peer_freq
+        cdef double a = 0, b = 0
+        cdef double x, y, w, off, sw, sx, sy, sxx, sxy
+        cdef bint slope
+
+        while first > 0 and x0 - self.ts_base[first - 1] < 10.0 * self.base_freq:
+            first -= 1
+
+        # few points or a short line give a bad slope: use the drift from the intervals, fit only the offset
+        slope = last - first >= 7 and x0 - self.ts_base[first] > 4.0 * self.base_freq
+
+        for k in range(4):      # reweighting passes; the first one takes all points equally
+            sw = sx = sy = sxx = sxy = 0
+            for i in range(first, self.n):
+                x = self.ts_base[i] - x0
+                y = self.ts_peer[i] - y0 - x * self.factor
+                w = 1
+                if k > 0:
+                    off = abs(y - a - b * x)
+                    if off > limit:
+                        w = limit / off
+                sw += w
+                sx += w * x
+                sy += w * y
+                sxx += w * x * x
+                sxy += w * x * y
+            if slope:
+                b = (sw * sxy - sx * sy) / (sw * sxx - sx * sx)
+            a = (sy - b * sx) / sw
+
+        self.base_avg = x0
+        self.peer_avg = y0 + a
+        self.factor += b
+        self.i_factor = 1 / self.factor
 
     cpdef double predict_peer(self, double base_ts):
         """
@@ -1070,8 +1102,9 @@ cdef _make_predictors(clock_pairs, station0, station1, double now):
     cdef double variance = pairing.variance
     cdef double stale = now - pairing.updated
 
-    # increase variance for stale pairings
-    variance *= 1.0 + stale / 60.0
+    # increase variance for stale pairings. Local patch: was only stale / 60 of the variance. Without new sync
+    # points LP's clock moves away by 40 ns per second (median) to 250 ns, and gave fixes 50 km wrong.
+    variance += (100e-9 * stale)**2
 
     # increase variance for pairing with fewer sync points
     if pairing.n < 10:

@@ -297,7 +297,15 @@ class MlatTracker(object):
 
             cluster.sort(key=operator.itemgetter(1))  # sort by increasing timestamp (todo: just assume descending..)
 
-            if elapsed < 60:
+            scan = None
+            if dof == 0:
+                # Local patch: no spare measurement (3 receivers + altitude). Upstream never starts a track here.
+                if altitude is None:
+                    continue
+                ac.last_resolve_attempt = now + 1  # the scan takes about 25 ms: one per second
+                scan = solver.Scan(cluster, altitude)
+                initial_guess = scan.best()
+            elif elapsed < 60:
                 initial_guess = last_result_position
             else:
                 initial_guess = cluster[0][0].position
@@ -328,13 +336,10 @@ class MlatTracker(object):
                 if error > max_error:
                     continue
 
-                # Local patch: no spare measurement (3 receivers + altitude), so use the result only
-                # if its error is under 15 km and no other place fits. Upstream never starts a track at dof 0.
-                if dof == 0:
-                    ac.last_resolve_attempt = now + 1  # the check takes about 25 ms: one per second
-                    if error > 15000 or solver.ambiguous(cluster, altitude, ecef, error):
-                        continue
-
+                # Local patch: use a result with no spare measurement only if its error is under 15 km and
+                # no other place fits.
+                if scan and (error > 15000 or scan.ambiguous(ecef, error)):
+                    continue
 
                 self.coordinator.stats_solve_success += 1
 
