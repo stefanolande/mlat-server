@@ -588,7 +588,8 @@ def make_clock(clock_type):
     if clock_type == 'sbs':
         return Clock(freq=20e6, max_freq_error=100e-6, jitter=500e-9)
     if clock_type == 'dump1090' or clock_type == 'unknown':
-        return Clock(freq=12e6, max_freq_error=100e-6, jitter=500e-9)
+        # local patch: was 500 ns. Our dump1090-fa sites measure about 0.2 us end to end (2026-12-22)
+        return Clock(freq=12e6, max_freq_error=100e-6, jitter=200e-9)
     raise NotImplementedError("{ct}".format(ct=clock_type))
 
 cdef int cp_size = 32

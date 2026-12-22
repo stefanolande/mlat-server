@@ -214,8 +214,8 @@ class MlatTracker(object):
         # find altitude
         if (
                 ac.altitude is None
-                or ac.altitude < config.MIN_ALT
-                or ac.altitude > config.MAX_ALT
+                or ac.altitude * constants.FTOM < config.MIN_ALT  # local patch: was feet against metres
+                or ac.altitude * constants.FTOM > config.MAX_ALT
                 or group.first_seen > ac.last_altitude_time + 45
             ):
             altitude = None
@@ -297,9 +297,6 @@ class MlatTracker(object):
 
             cluster.sort(key=operator.itemgetter(1))  # sort by increasing timestamp (todo: just assume descending..)
 
-            if elapsed > 30 and dof == 0:
-                continue
-
             if elapsed < 60:
                 initial_guess = last_result_position
             else:
@@ -311,7 +308,7 @@ class MlatTracker(object):
             if r:
                 # estimate the error
                 ecef, ecef_cov = r
-                max_error = 10e3 # 10 km
+                max_error = 30e3  # local patch: was 10 km, our sites are close together
                 if ecef_cov is not None:
                     var_est = numpy.trace(ecef_cov)
                 else:
@@ -330,6 +327,13 @@ class MlatTracker(object):
 
                 if error > max_error:
                     continue
+
+                # Local patch: no spare measurement (3 receivers + altitude), so use the result only
+                # if its error is under 15 km and no other place fits. Upstream never starts a track at dof 0.
+                if dof == 0:
+                    ac.last_resolve_attempt = now + 1  # the check takes about 25 ms: one per second
+                    if error > 15000 or solver.ambiguous(cluster, altitude, ecef, error):
+                        continue
 
 
                 self.coordinator.stats_solve_success += 1

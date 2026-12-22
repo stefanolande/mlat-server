@@ -24,6 +24,7 @@ produce a position.
 import logging
 import math
 
+import numpy
 import scipy.optimize
 
 from mlat import geodesy, constants, profile
@@ -127,3 +128,32 @@ def solve(measurements, altitude, altitude_error, initial_guess):
         # Solver failed
         #glogger.info("solver: failed: {0} {1}".format(ler, mesg))
         return None
+
+
+def ambiguous(measurements, altitude, position, error=0):
+    """Local patch: True if a place more than 8 km and more than 4 times the error estimate from position,
+    at the same altitude and up to 450 km away, also fits the time differences within 0.6 us (180 m, 3
+    sigma at 0.2 us). Nearer places are the same long error zone, not a second solution. A scan, not the
+    solver: from a near starting point the solver often misses the true place of a distant aircraft."""
+    if altitude is None:
+        return True
+    lat0, lon0, _ = geodesy.ecef2llh(measurements[0][0].position)
+    bearing = numpy.radians(numpy.arange(0, 360, 0.5))[:, None]
+    km = numpy.geomspace(1, 450, 90)[None, :]
+    lat = numpy.radians(lat0 + km / 111.2 * numpy.cos(bearing))
+    lon = numpy.radians(lon0 + km / 111.2 * numpy.sin(bearing) / numpy.cos(lat))
+    e2 = 0.00669438     # WGS84
+    n = 6378137 / numpy.sqrt(1 - e2 * numpy.sin(lat)**2)
+    grid = ((n + altitude) * numpy.cos(lat) * numpy.cos(lon),
+            (n + altitude) * numpy.cos(lat) * numpy.sin(lon),
+            (n * (1 - e2) + altitude) * numpy.sin(lat))
+
+    def distance(point):
+        return numpy.sqrt(sum((g - x)**2 for g, x in zip(grid, point)))
+
+    first = distance(measurements[0][0].position)
+    fits = distance(position) > max(8000, 4 * error)
+    for receiver, timestamp, _ in measurements[1:]:
+        delta = (timestamp - measurements[0][1]) * constants.Cair
+        fits &= abs(distance(receiver.position) - first - delta) < 180
+    return bool(fits.any())
