@@ -52,6 +52,9 @@ class TrackedAircraft(object):
         # invariant: r.sync_interest.contains(a) iff a.sync_interest.contains(r)
         self.sync_interest = set()
 
+        # local patch: receiver -> [(clock ticks, ECEF position), ...], see ClockTracker.modes_sync
+        self.adsb_track = {}
+
         # set of receivers who have seen ADS-B from this aircraft
         self.adsb_seen = set()
 
@@ -171,6 +174,7 @@ class Tracker(object):
             ac.tracking.discard(receiver)
             ac.sync_interest.discard(receiver)
             ac.adsb_seen.discard(receiver)
+            ac.adsb_track.pop(receiver, None)
             ac.mlat_interest.discard(receiver)
             if not ac.tracking:
                 del self.aircraft[ac.icao]
@@ -324,6 +328,14 @@ class Tracker(object):
             if addSome > 0:
                 acAvailable = receiver.tracking.difference(new_sync)
                 new_sync |= set(random.sample(list(acAvailable), k=min(len(acAvailable), addSome)))
+
+        # Local patch: a receiver that hears few ADS-B positions syncs with other Mode S messages too
+        # (ClockTracker.modes_sync). It and its peers must send the same aircraft.
+        # ponytail: no limit on the rate, it is for a server with a few receivers
+        for ac in receiver.tracking:
+            if ac.adsb_seen and not ac.sync_dont_use and any(
+                    r1.last_rate_report is not None and len(r1.last_rate_report) < 8 for r1 in ac.tracking):
+                new_sync.add(ac)
 
         #if receiver.focus:
         #    glogger.warn('new_sync:' + str([format(a.icao, '06x') for a in new_sync]))

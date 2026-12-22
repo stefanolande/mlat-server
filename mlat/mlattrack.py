@@ -128,6 +128,17 @@ class MlatTracker(object):
         del self.pending[group.message]
 
 
+        # Local patch: a Mode S message of an aircraft with good ADS-B is for clock sync, not for a position.
+        # Our mlat-client sends them; DF17 positions (type 9-18) have their own way, receiver_sync.
+        # (receiver_sync can put a decoded message here instead of bytes: that one is for a position.)
+        m = group.message
+        if len(group.receivers) > 1 and isinstance(m, bytes) and not (m[0] >> 3 == 17 and 9 <= m[4] >> 3 <= 18):
+            decoded = modes_cython.message.decode(m)
+            ac = self.tracker.aircraft.get(decoded.address) if decoded else None
+            if ac and ac.adsb_track and not ac.do_mlat and not ac.sync_dont_use:
+                self.clock_tracker.modes_sync(group.copies, ac, time.time())
+                return
+
         # less than 3 messages -> no go
         if len(group.copies) < 3:
             return

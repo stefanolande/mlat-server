@@ -94,6 +94,29 @@ cdef class SyncPoint:
         self.interval = interval
         self.receivers = []  # a list of (receiver, timestampA, timestampB) values
 
+cdef _track_position(list track, double t, double freq):
+    """Local patch: the place at time t (clock ticks) from ADS-B positions [(ticks, ecef), ...], or None.
+    Between two positions up to 10 s apart, or up to 3 s after the last one."""
+    cdef int i = len(track) - 1
+    if i < 1 or t > track[i][0] + 3 * freq:
+        return None
+    t1, p1 = track[i]
+    if t > t1:
+        while i > 0 and t1 - track[i][0] < 2 * freq:    # a short base gives a bad speed
+            i -= 1
+        t0, p0 = track[i]
+    else:
+        while i > 0 and track[i][0] > t:
+            i -= 1
+        t0, p0 = track[i]
+        t1, p1 = track[i + 1]
+        if t0 > t:
+            return None
+    if t1 - t0 > 10 * freq:
+        return None
+    cdef double f = (t - t0) / (t1 - t0)
+    return [a + (b - a) * f for a, b in zip(p0, p1)]
+
 cdef double ecef_distance(p0, p1):
     """Returns the straight-line distance in metres between two ECEF points."""
     return sqrt((p0[0] - p1[0])**2 + (p0[1] - p1[1])**2 + (p0[2] - p1[2])**2)
@@ -136,6 +159,18 @@ cdef _add_to_existing_syncpoint(dict clock_pairs, SyncPoint syncpoint, r0, doubl
 
     # compute interval, adjusted for transmitter motion
     cdef double i0 = td0B - td0A
+
+    # local patch: remember where the aircraft was, for modes_sync
+    # (this file has wraparound=False: a negative index crashes)
+    cdef list track = syncpoint.ac.adsb_track.setdefault(r0, [])
+    cdef double last_t = track[len(track) - 1][0] if track else -1
+    if t0B < last_t - 10 * r0.clock.freq:       # the clock went back
+        track.clear()
+        last_t = -1
+    if t0B > last_t:
+        track.append((t0B, syncpoint.posB))
+        if len(track) > 20:
+            track.pop(0)
 
     cdef SyncShard r0l = SyncShard()
     cdef SyncShard r1l
@@ -494,6 +529,47 @@ class ClockTracker(object):
 
         _add_to_existing_syncpoint(self.clock_pairs, syncpoint, receiver, tA, tB)
 
+    def modes_sync(self, copies, ac, double now):
+        """Local patch: sync from copies [(receiver, timestamp, utc), ...] of any Mode S message of an
+        aircraft with a known ADS-B position. Only for pairs without a newer sync point: LP hears few
+        position messages, and its clock moves away by 40-250 ns per second."""
+        cdef ClockPairing pairing
+        cdef double t0, t1, d0, d1, freq0, freq1
+        times = {}
+        for receiver, timestamp, _ in copies:
+            times.setdefault(receiver, []).append(timestamp)
+        for r0 in times:
+            for r1 in times:
+                if not r0 < r1:
+                    continue
+                pairing = self.clock_pairs.get((r0, r1))
+                if pairing is None or not pairing.valid or now - pairing.update_attempted < 0.2:
+                    continue
+                freq0 = r0.clock.freq
+                freq1 = r1.clock.freq
+                for t0 in sorted(times[r0], reverse=True):
+                    if t0 <= pairing.ts_base[pairing.n - 1] + 0.2 * freq0:
+                        break
+                    # the message has no time of its own: find the copy that the clocks say is the same one
+                    t1 = min(times[r1], key=lambda t: abs(t - pairing.predict_peer(t0)))
+                    if abs(t1 - pairing.predict_peer(t0)) > 1e-3 * freq1:
+                        continue
+                    position = (_track_position(ac.adsb_track.get(r0, []), t0, freq0)
+                                or _track_position(ac.adsb_track.get(r1, []), t1, freq1))
+                    if position is None:
+                        continue
+                    d0 = ecef_distance(position, r0.position)
+                    d1 = ecef_distance(position, r1.position)
+                    if d0 > MAX_RANGE or d1 > MAX_RANGE:
+                        continue
+                    t0 -= d0 * r0.clock.delayFactor
+                    t1 -= d1 * r1.clock.delayFactor
+                    # another message with the same bytes, not the same transmission
+                    if abs(t1 - pairing.predict_peer(t0)) > 20e-6 * freq1:
+                        continue
+                    pairing.update_single(ac.icao, t0, t1, now, ac)
+                    break
+
     def clear_all_sync_points(self):
         """Clear all syncpoint lists from sync_points.
             called every 15 seconds by coordinator
@@ -712,6 +788,21 @@ cdef class ClockPairing(object):
             self.peer.last_sync = now
 
         return self.valid
+
+    cdef update_single(self, address, double base_ts, double peer_ts, double now, ac):
+        """Local patch: update() for one message. The interval goes back to a stored point 2-10 s older;
+        without one, the drift stays as it is."""
+        cdef int i = self.n - 1
+        cdef double base_interval = self.base_freq
+        cdef double peer_interval = base_interval * self.factor
+        if i < 0 or base_ts <= self.ts_base[i] or peer_ts <= self.ts_peer[i]:
+            return False
+        while i >= 0 and base_ts - self.ts_base[i] < 2 * self.base_freq:
+            i -= 1
+        if i >= 0 and base_ts - self.ts_base[i] < 10 * self.base_freq:
+            base_interval = base_ts - self.ts_base[i]
+            peer_interval = peer_ts - self.ts_peer[i]
+        return self.update(address, base_ts, peer_ts, base_interval, peer_interval, now, ac)
 
     cpdef update(self, address, double base_ts, double peer_ts, double base_interval, double peer_interval, double now, ac):
         """Update the relative drift and offset of this pairing given:
