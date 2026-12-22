@@ -29,7 +29,7 @@ from mlat import constants
 #
 # Please remember that this needs to be _the code that the server is running_.
 #
-AGPL_SERVER_CODE_URL = "https://github.com/wiedehopf/mlat-server"
+AGPL_SERVER_CODE_URL = "https://github.com/stefanolande/mlat-server/tree/modeac"
 
 # minimum NUCp value to accept as a sync message
 MIN_NUC = 6
@@ -60,7 +60,8 @@ SOLVER_MAXFEV = 165
 
 # limit group size, discard the rest of message copies
 # first pruning step before clock normalization
-MAX_GROUP = 15
+# One radar dwell gives about 10 identical synthetic Mode A/C frames per receiver: 15 fill too soon.
+MAX_GROUP = 150
 
 DEBUG_FOCUS='euerdorf'
 
