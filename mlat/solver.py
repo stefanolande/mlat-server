@@ -164,7 +164,7 @@ class Scan:
 
     def ambiguous(self, position, error):
         """True if a place more than 8 km and more than 4 times the error estimate from position also fits
-        within 2 sigma: about 90 m with fresh clocks, kilometres without. Nearer places are the same long
+        within 2.5 sigma: about 70 m with fresh clocks, kilometres without. Nearer places are the same long
         error zone, not a second solution."""
         far = self._distance(position) > max(8000, 4 * error)
-        return bool((far & (self.misfit < 2)).any())
+        return bool((far & (self.misfit < 2.5)).any())

@@ -336,9 +336,9 @@ class MlatTracker(object):
                 if error > max_error:
                     continue
 
-                # Local patch: use a result with no spare measurement only if its error is under 15 km and
-                # no other place fits.
-                if scan and (error > 15000 or scan.ambiguous(ecef, error)):
+                # Local patch: use a result with no spare measurement only if its error is under 9 km and
+                # no other place fits. (This was 15 km when the error estimate was about 1.6 times too large.)
+                if scan and (error > 9000 or scan.ambiguous(ecef, error)):
                     continue
 
                 self.coordinator.stats_solve_success += 1

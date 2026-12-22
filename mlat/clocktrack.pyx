@@ -588,8 +588,9 @@ def make_clock(clock_type):
     if clock_type == 'sbs':
         return Clock(freq=20e6, max_freq_error=100e-6, jitter=500e-9)
     if clock_type == 'dump1090' or clock_type == 'unknown':
-        # local patch: was 500 ns. Measured on ADS-B, one reply: 40-50 ns at GP2 and poseidon, 100 ns at LP
-        return Clock(freq=12e6, max_freq_error=100e-6, jitter=80e-9)
+        # local patch: was 500 ns. Measured on ADS-B, one reply: 40-50 ns at GP2 and poseidon, 100 ns at LP.
+        # The sync points show what a receiver has above this: see _make_predictors
+        return Clock(freq=12e6, max_freq_error=100e-6, jitter=55e-9)
     raise NotImplementedError("{ct}".format(ct=clock_type))
 
 cdef int cp_size = 64  # local patch: was 32, the line fit wants more points
@@ -1099,7 +1100,10 @@ cdef _make_predictors(clock_pairs, station0, station1, double now):
 
     cdef ClockPairing pairing = pair
 
-    cdef double variance = pairing.variance
+    # Local patch: pairing.variance is the spread of single sync points around the line, so it has the message
+    # noise of both receivers in it. _convert_timestamps adds that noise once for each receiver: here only what
+    # is above it. Not 0: the spanning tree in normalize2 takes 0 as "no connection".
+    cdef double variance = max((20e-9)**2, pairing.variance - station0.clock.jitter**2 - station1.clock.jitter**2)
     cdef double stale = now - pairing.updated
 
     # increase variance for stale pairings. Local patch: was only stale / 60 of the variance. Without new sync
@@ -1158,12 +1162,12 @@ cdef _convert_timestamps(g, timestamp_map, predictor_map, node, results, convers
     timestamp_map: dict of node -> [(timestamp, utc), ...] to convert
     results: dict of node -> (variance, [(converted timestamp, utc), ...])
     conversion_chain: list of predictor tuples to apply to node, in order
-    variance: the total error introduced by chain: sum([p.variance for p in chain])
+    variance: the total error introduced by chain: sum([p.variance for p in chain]), without message noise
     """
 
     # convert our own timestamp using the provided chain
     r = []
-    results[node] = (variance, r)   # also used as a visited-map
+    results[node] = (variance + node.clock.jitter**2, r)   # also used as a visited-map
     for ts, utc in timestamp_map[node]:
         for predictor in conversion_chain:
             ts = predictor.target_ref + (ts - predictor.source_ref) * predictor.factor
@@ -1286,7 +1290,7 @@ def normalize(clocktracker, timestamp_map):
         conversion_chain = [_Predictor(target_ref, source_ref, factor, variance)]
 
         _convert_timestamps(g, timestamp_map, predictor_map, central, results,
-                            conversion_chain, central.clock.jitter**2)
+                            conversion_chain, 0.0)
 
         resultComponents.append(results)
 
@@ -1467,7 +1471,7 @@ def normalize2(clocktracker, timestamp_map):
         conversion_chain = [_Predictor(target_ref, source_ref, factor, variance)]
 
         _convert_timestamps(g, timestamp_map, predictor_map, central, results,
-                            conversion_chain, central.clock.jitter**2)
+                            conversion_chain, 0.0)
 
         resultComponents.append(results)
 
